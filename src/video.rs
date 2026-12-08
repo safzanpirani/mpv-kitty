@@ -876,17 +876,20 @@ impl Session {
         }
         Self::deliver(&self.socket, &mut pending)
     }
+    /// One connection per command: mpv stops reading a client once its reply to the first line
+    /// hits a closed socket, so a batch on one connection loses every line after the first.
     fn deliver(socket: &std::path::Path, pending: &mut Vec<String>) -> io::Result<()> {
-        let mut socket = match std::os::unix::net::UnixStream::connect(socket) {
-            Ok(socket) => socket,
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        socket.set_write_timeout(Some(std::time::Duration::from_millis(50)))?;
-        let mut batch = pending.join("\n");
-        batch.push('\n');
-        pending.clear();
-        socket.write_all(batch.as_bytes())
+        while let Some(line) = pending.first() {
+            let mut conn = match std::os::unix::net::UnixStream::connect(socket) {
+                Ok(conn) => conn,
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            conn.set_write_timeout(Some(std::time::Duration::from_millis(50)))?;
+            writeln!(conn, "{line}")?;
+            pending.remove(0);
+        }
+        Ok(())
     }
     pub(crate) fn status(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child.try_wait()
@@ -1284,11 +1287,15 @@ mod tests {
         session.command(serde_json::json!(["add", "volume", 5])).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         session.flush().unwrap();
-        let (conn, _) = listener.accept().unwrap();
-        let lines: Vec<String> = BufReader::new(conn).lines().map(Result::unwrap).collect();
+        // In order, each on its own connection, as mpv reads only the first line of a client.
+        let lines: Vec<String> = (0..2)
+            .map(|_| BufReader::new(listener.accept().unwrap().0).lines().map(Result::unwrap).collect::<Vec<_>>().join("\n"))
+            .collect();
         assert_eq!(lines, [r#"{"command":["cycle","pause"]}"#, r#"{"command":["add","volume",5]}"#]);
         // Nothing left to resend.
         session.flush().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
         drop(session);
     }
     #[test]
