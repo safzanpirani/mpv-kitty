@@ -808,6 +808,8 @@ pub(crate) struct Session {
     child: Child,
     reader: Option<JoinHandle<()>>,
     socket: std::path::PathBuf,
+    /// Commands sent before mpv opened its socket, delivered once it does.
+    pending: std::sync::Mutex<Vec<String>>,
     progress: std::sync::Arc<std::sync::Mutex<Progress>>,
     observer: Option<JoinHandle<()>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -848,6 +850,7 @@ impl Session {
             child,
             reader: Some(reader),
             socket,
+            pending: Default::default(),
             progress,
             observer: Some(observer),
             stop,
@@ -856,37 +859,46 @@ impl Session {
     pub(crate) fn progress(&self) -> Progress {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Send one IPC command. mpv creates its socket shortly after it starts, so a command sent
-    /// right after `start` waits up to a second for it.
+    /// Send one IPC command. mpv opens its socket only after it has started, which can take
+    /// seconds on a cold launch (macOS scans a freshly installed binary and its libraries), so a
+    /// command sent before then is queued and delivered by a later `command` or `flush`.
     pub(crate) fn command(&self, command: serde_json::Value) -> io::Result<()> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        let mut socket = loop {
-            match std::os::unix::net::UnixStream::connect(&self.socket) {
-                Ok(socket) => break socket,
-                Err(e)
-                    if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                Err(e) => return Err(e),
-            }
+        let line = serde_json::to_string(&serde_json::json!({"command": command})).map_err(io::Error::other)?;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(line);
+        Self::deliver(&self.socket, &mut pending)
+    }
+    /// Deliver queued commands if mpv's socket is up by now.
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return Ok(());
+        }
+        Self::deliver(&self.socket, &mut pending)
+    }
+    fn deliver(socket: &std::path::Path, pending: &mut Vec<String>) -> io::Result<()> {
+        let mut socket = match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(socket) => socket,
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(()),
+            Err(e) => return Err(e),
         };
         socket.set_write_timeout(Some(std::time::Duration::from_millis(50)))?;
-        let line = serde_json::to_string(&serde_json::json!({"command": command})).map_err(io::Error::other)?;
-        writeln!(socket, "{line}")
+        let mut batch = pending.join("\n");
+        batch.push('\n');
+        pending.clear();
+        socket.write_all(batch.as_bytes())
     }
     pub(crate) fn status(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child.try_wait()
     }
 }
 /// Wait for mpv's IPC socket, subscribe to the position, and keep `progress` current until mpv exits.
+/// The wait has no deadline: a cold mpv launch can take seconds, and `stop` ends it on drop.
 #[cfg(unix)]
 fn observe(socket: &std::path::Path, progress: &std::sync::Mutex<Progress>, stop: &std::sync::atomic::AtomicBool) {
     use std::sync::atomic::Ordering;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut conn = loop {
-        if stop.load(Ordering::Relaxed) || std::time::Instant::now() > deadline {
+        if stop.load(Ordering::Relaxed) {
             return;
         }
         match std::os::unix::net::UnixStream::connect(socket) {
@@ -1245,10 +1257,38 @@ mod tests {
             child,
             reader: Some(reader),
             socket: std::env::temp_dir().join(format!("mpv-kitty-nonexistent-{}", std::process::id())),
+            pending: Default::default(),
             progress: Default::default(),
             observer: None,
             stop: Default::default(),
         };
+        drop(session);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn commands_before_mpvs_socket_exists_are_queued_and_delivered() {
+        let socket = std::env::temp_dir().join(format!("mpv-kitty-late-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let session = Session {
+            rx: None,
+            child: Command::new("sh").args(["-c", "exec sleep 30"]).spawn().unwrap(),
+            reader: None,
+            socket: socket.clone(),
+            pending: Default::default(),
+            progress: Default::default(),
+            observer: None,
+            stop: Default::default(),
+        };
+        // mpv hasn't opened its socket yet: queued, not an error.
+        session.command(serde_json::json!(["cycle", "pause"])).unwrap();
+        session.command(serde_json::json!(["add", "volume", 5])).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        session.flush().unwrap();
+        let (conn, _) = listener.accept().unwrap();
+        let lines: Vec<String> = BufReader::new(conn).lines().map(Result::unwrap).collect();
+        assert_eq!(lines, [r#"{"command":["cycle","pause"]}"#, r#"{"command":["add","volume",5]}"#]);
+        // Nothing left to resend.
+        session.flush().unwrap();
         drop(session);
     }
     #[test]

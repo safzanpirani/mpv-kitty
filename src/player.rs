@@ -30,6 +30,7 @@ impl Player {
     /// skipped. True once mpv has exited and its last frame has been rendered; an error when
     /// mpv failed (exit code 4, a user quit, counts as success).
     pub fn tick(&mut self) -> io::Result<bool> {
+        self.session.flush()?;
         loop {
             match self.session.rx.as_ref().map(|rx| rx.try_recv()) {
                 Some(Ok(Ok(frame))) => {
