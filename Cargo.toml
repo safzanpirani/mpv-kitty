@@ -1,6 +1,6 @@
 [package]
 name = "mpv-kitty"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Play video inside any rectangle of a terminal: mpv decodes, the kitty graphics protocol draws"
